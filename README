@@ -5,7 +5,10 @@ dwm is an extremely fast, small, and dynamic window manager for X.
 
 Requirements
 ------------
-In order to build dwm you need the Xlib header files.
+In order to build dwm you need the Xlib header files. On Debian or Ubuntu
+you can install the build and runtime dependencies with:
+
+    ./scripts/prepare.sh
 
 
 Installation

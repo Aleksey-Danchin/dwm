@@ -36,6 +36,7 @@
 #include <X11/Xlib.h>
 #include <X11/Xproto.h>
 #include <X11/Xutil.h>
+#include <X11/XKBlib.h>
 #ifdef XINERAMA
 #include <X11/extensions/Xinerama.h>
 #endif /* XINERAMA */
@@ -160,6 +161,9 @@ static void destroynotify(XEvent *e);
 static void detach(Client *c);
 static void detachstack(Client *c);
 static Monitor *dirtomon(int dir);
+static void applystatuscode(const char *code, Clr *scm, int *fg_alloc, int *bg_alloc);
+static int drawstatusbar(Monitor *m, int bh, const char *text);
+static void xkbnotify(XEvent *e);
 static void drawbar(Monitor *m);
 static void drawbars(void);
 static void enternotify(XEvent *e);
@@ -235,11 +239,15 @@ static void zoom(const Arg *arg);
 
 /* variables */
 static const char broken[] = "broken";
-static char stext[256];
+static char stext[4096];
 static int screen;
 static int sw, sh;           /* X display screen geometry width, height */
 static int bh;               /* bar height */
 static int lrpad;            /* sum of left and right padding for text */
+static int statustw;         /* width of the status text */
+static int xkb_event_base = -1;
+static int xkb_group = -1;
+static unsigned int xkb_locked_mods;
 static int (*xerrorxlib)(Display *, XErrorEvent *);
 static unsigned int numlockmask = 0;
 static void (*handler[LASTEvent]) (XEvent *) = {
@@ -440,7 +448,7 @@ buttonpress(XEvent *e)
 			arg.ui = 1 << i;
 		} else if (ev->x < x + TEXTW(selmon->ltsymbol))
 			click = ClkLtSymbol;
-		else if (ev->x > selmon->ww - (int)TEXTW(stext) + lrpad - 2)
+		else if (ev->x > selmon->ww - statustw)
 			click = ClkStatusText;
 		else
 			click = ClkWinTitle;
@@ -697,6 +705,126 @@ dirtomon(int dir)
 	return m;
 }
 
+static void
+applystatuscode(const char *code, Clr *scm, int *fg_alloc, int *bg_alloc)
+{
+	if (code[0] == 'c' && code[1] == '#') {
+		if (*fg_alloc)
+			drw_clr_free(drw, &scm[ColFg]);
+		drw_clr_create(drw, &scm[ColFg], code + 1);
+		*fg_alloc = 1;
+	} else if (code[0] == 'b' && code[1] == '#') {
+		if (*bg_alloc)
+			drw_clr_free(drw, &scm[ColBg]);
+		drw_clr_create(drw, &scm[ColBg], code + 1);
+		*bg_alloc = 1;
+	} else if (code[0] == 'd' && code[1] == '\0') {
+		if (*fg_alloc) {
+			drw_clr_free(drw, &scm[ColFg]);
+			*fg_alloc = 0;
+		}
+		if (*bg_alloc) {
+			drw_clr_free(drw, &scm[ColBg]);
+			*bg_alloc = 0;
+		}
+		scm[ColFg] = scheme[SchemeNorm][ColFg];
+		scm[ColBg] = scheme[SchemeNorm][ColBg];
+	}
+}
+
+static int
+drawstatusbar(Monitor *m, int bh, const char *text)
+{
+	int i, ret, w, x, segw;
+	size_t textlen;
+	unsigned int width = 0;
+	char *p, *seg, *copy;
+	Clr scm[3];
+	int fg_alloc = 0, bg_alloc = 0;
+
+	if (!text)
+		text = "";
+	textlen = strlen(text);
+	copy = ecalloc(textlen + 1, sizeof(char));
+	memcpy(copy, text, textlen + 1);
+
+	/* First pass: compute the visible width, ignoring status2d codes. */
+	seg = copy;
+	for (i = 0; copy[i]; i++) {
+		if (copy[i] != '^')
+			continue;
+		for (w = i + 1; copy[w] && copy[w] != '^'; w++)
+			;
+		if (copy[w] != '^')
+			continue;
+		copy[i] = '\0';
+		width += drw_fontset_getwidth(drw, seg);
+		copy[i] = '^';
+		if (copy[i + 1] == 'f')
+			width += atoi(copy + i + 2);
+		seg = copy + w + 1;
+		i = w;
+	}
+	width += drw_fontset_getwidth(drw, seg);
+
+	w = width + 2; /* 1px padding on both sides */
+	ret = x = m->ww - w;
+
+	scm[ColFg] = scheme[SchemeNorm][ColFg];
+	scm[ColBg] = scheme[SchemeNorm][ColBg];
+	scm[ColBorder] = scheme[SchemeNorm][ColBorder];
+	drw_setscheme(drw, scm);
+	drw_rect(drw, x, 0, w, bh, 1, 1);
+	x++;
+
+	/* Second pass: draw text and apply status2d color codes. */
+	seg = copy;
+	p = copy;
+	for (i = 0; p[i]; i++) {
+		if (p[i] != '^')
+			continue;
+		for (w = i + 1; p[w] && p[w] != '^'; w++)
+			;
+		if (p[w] != '^')
+			continue;
+		p[i] = '\0';
+		segw = drw_fontset_getwidth(drw, seg);
+		if (segw > 0)
+			drw_text(drw, x, 0, segw, bh, 0, seg, 0);
+		x += segw;
+		p[i] = '^';
+
+		p[w] = '\0';
+		if (p[i + 1] == 'r') {
+			int rx, ry, rw, rh;
+			if (sscanf(p + i + 2, "%d,%d,%d,%d",
+			           &rx, &ry, &rw, &rh) == 4)
+				drw_rect(drw, x + rx, ry, rw, rh, 1, 0);
+		} else if (p[i + 1] == 'f') {
+			x += atoi(p + i + 2);
+		} else {
+			applystatuscode(p + i + 1, scm, &fg_alloc, &bg_alloc);
+		}
+		p[w] = '^';
+
+		seg = p + w + 1;
+		i = w;
+	}
+	segw = drw_fontset_getwidth(drw, seg);
+	if (segw > 0)
+		drw_text(drw, x, 0, segw, bh, 0, seg, 0);
+	x += segw;
+
+	if (fg_alloc)
+		drw_clr_free(drw, &scm[ColFg]);
+	if (bg_alloc)
+		drw_clr_free(drw, &scm[ColBg]);
+	drw_setscheme(drw, scheme[SchemeNorm]);
+	free(copy);
+
+	return ret;
+}
+
 void
 drawbar(Monitor *m)
 {
@@ -711,9 +839,8 @@ drawbar(Monitor *m)
 
 	/* draw status first so it can be overdrawn by tags later */
 	if (m == selmon) { /* status is only drawn on selected monitor */
-		drw_setscheme(drw, scheme[SchemeNorm]);
-		tw = TEXTW(stext) - lrpad + 2; /* 2px right padding */
-		drw_text(drw, m->ww - tw, 0, tw, bh, 0, stext, 0);
+		tw = m->ww - drawstatusbar(m, bh, stext);
+		statustw = m->ww - tw;
 	}
 
 	for (c = m->clients; c; c = c->next) {
@@ -1258,6 +1385,25 @@ propertynotify(XEvent *e)
 	}
 }
 
+static void
+xkbnotify(XEvent *e)
+{
+	XkbEvent *ev = (XkbEvent *)e;
+	Arg a = {.v = keyboardrefresh};
+	int group;
+	unsigned int lockedmods;
+
+	if (ev->any.xkb_type != XkbStateNotify)
+		return;
+	group = ev->state.group;
+	lockedmods = ev->state.locked_mods & LockMask;
+	if (group == xkb_group && lockedmods == xkb_locked_mods)
+		return;
+	xkb_group = group;
+	xkb_locked_mods = lockedmods;
+	spawn(&a);
+}
+
 void
 quit(const Arg *arg)
 {
@@ -1388,9 +1534,12 @@ run(void)
 	XEvent ev;
 	/* main event loop */
 	XSync(dpy, False);
-	while (running && !XNextEvent(dpy, &ev))
-		if (handler[ev.type])
+	while (running && !XNextEvent(dpy, &ev)) {
+		if (ev.type == xkb_event_base)
+			xkbnotify(&ev);
+		else if (handler[ev.type])
 			handler[ev.type](&ev); /* call handler */
+	}
 }
 
 void
@@ -1543,7 +1692,10 @@ void
 setup(void)
 {
 	int i;
+	int xkb_opcode, xkb_event, xkb_error;
+	int xkb_major = XkbMajorVersion, xkb_minor = XkbMinorVersion;
 	XSetWindowAttributes wa;
+	XkbStateRec xkb_state;
 	Atom utf8string;
 	struct sigaction sa;
 
@@ -1612,6 +1764,16 @@ setup(void)
 		|LeaveWindowMask|StructureNotifyMask|PropertyChangeMask;
 	XChangeWindowAttributes(dpy, root, CWEventMask|CWCursor, &wa);
 	XSelectInput(dpy, root, wa.event_mask);
+	if (XkbQueryExtension(dpy, &xkb_opcode, &xkb_event, &xkb_error,
+	                      &xkb_major, &xkb_minor)) {
+		xkb_event_base = xkb_event;
+		XkbSelectEvents(dpy, XkbUseCoreKbd, XkbStateNotifyMask,
+		                XkbStateNotifyMask);
+		if (XkbGetState(dpy, XkbUseCoreKbd, &xkb_state) == Success) {
+			xkb_group = xkb_state.group;
+			xkb_locked_mods = xkb_state.locked_mods & LockMask;
+		}
+	}
 	grabkeys();
 	focus(NULL);
 }
@@ -1849,12 +2011,19 @@ updatebars(void)
 void
 updatebarpos(Monitor *m)
 {
-	m->wy = m->my;
-	m->wh = m->mh;
+	m->wx = m->mx + gap;
+	m->ww = m->mw - 2 * gap;
+	m->wy = m->my + gap;
+	m->wh = m->mh - 2 * gap;
 	if (m->showbar) {
-		m->wh -= bh;
-		m->by = m->topbar ? m->wy : m->wy + m->wh;
-		m->wy = m->topbar ? m->wy + bh : m->wy;
+		if (m->topbar) {
+			m->by = m->my + gap;
+			m->wy = m->by + bh + gap;
+			m->wh = m->my + m->mh - gap - m->wy;
+		} else {
+			m->by = m->my + m->mh - gap - bh;
+			m->wh = m->by - gap - m->wy;
+		}
 	} else
 		m->by = -bh;
 }
