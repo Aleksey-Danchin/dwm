@@ -163,6 +163,7 @@ static void detachstack(Client *c);
 static Monitor *dirtomon(int dir);
 static void applystatuscode(const char *code, Clr *scm, int *fg_alloc, int *bg_alloc);
 static int drawstatusbar(Monitor *m, int bh, const char *text);
+static int statuson(Monitor *m);
 static void xkbnotify(XEvent *e);
 static void drawbar(Monitor *m);
 static void drawbars(void);
@@ -179,6 +180,7 @@ static int gettextprop(Window w, Atom atom, char *text, unsigned int size);
 static void grabbuttons(Client *c, int focused);
 static void grabkeys(void);
 static void incnmaster(const Arg *arg);
+static int keymatch(KeyCode keycode, KeySym keysym);
 static void keypress(XEvent *e);
 static void killclient(const Arg *arg);
 static void manage(Window w, XWindowAttributes *wa);
@@ -448,7 +450,7 @@ buttonpress(XEvent *e)
 			arg.ui = 1 << i;
 		} else if (ev->x < x + TEXTW(selmon->ltsymbol))
 			click = ClkLtSymbol;
-		else if (ev->x > selmon->ww - statustw)
+		else if (statuson(selmon) && ev->x > selmon->ww - statustw)
 			click = ClkStatusText;
 		else
 			click = ClkWinTitle;
@@ -825,6 +827,22 @@ drawstatusbar(Monitor *m, int bh, const char *text)
 	return ret;
 }
 
+static int
+statuson(Monitor *m)
+{
+	Monitor *mi;
+	int i = 0;
+
+	if (statusall)
+		return 1;
+	if (statusmon < 0)
+		return m == selmon;
+	for (mi = mons; mi; mi = mi->next, i++)
+		if (i == statusmon)
+			return m == mi;
+	return 0;
+}
+
 void
 drawbar(Monitor *m)
 {
@@ -838,7 +856,7 @@ drawbar(Monitor *m)
 		return;
 
 	/* draw status first so it can be overdrawn by tags later */
-	if (m == selmon) { /* status is only drawn on selected monitor */
+	if (statuson(m)) {
 		tw = m->ww - drawstatusbar(m, bh, stext);
 		statustw = m->ww - tw;
 	}
@@ -1086,24 +1104,19 @@ grabkeys(void)
 	{
 		unsigned int i, j, k;
 		unsigned int modifiers[] = { 0, LockMask, numlockmask, numlockmask|LockMask };
-		int start, end, skip;
-		KeySym *syms;
+		int start, end;
 
 		XUngrabKey(dpy, AnyKey, AnyModifier, root);
 		XDisplayKeycodes(dpy, &start, &end);
-		syms = XGetKeyboardMapping(dpy, start, end - start + 1, &skip);
-		if (!syms)
-			return;
 		for (k = start; k <= end; k++)
 			for (i = 0; i < LENGTH(keys); i++)
 				/* skip modifier codes, we do that ourselves */
-				if (keys[i].keysym == syms[(k - start) * skip])
+				if (keymatch((KeyCode)k, keys[i].keysym))
 					for (j = 0; j < LENGTH(modifiers); j++)
 						XGrabKey(dpy, k,
 							 keys[i].mod | modifiers[j],
 							 root, True,
 							 GrabModeAsync, GrabModeAsync);
-		XFree(syms);
 	}
 }
 
@@ -1126,17 +1139,26 @@ isuniquegeom(XineramaScreenInfo *unique, size_t n, XineramaScreenInfo *info)
 }
 #endif /* XINERAMA */
 
+static int
+keymatch(KeyCode keycode, KeySym keysym)
+{
+	unsigned int group;
+
+	for (group = 0; group < XkbNumKbdGroups; group++)
+		if (XkbKeycodeToKeysym(dpy, keycode, group, 0) == keysym)
+			return 1;
+	return 0;
+}
+
 void
 keypress(XEvent *e)
 {
 	unsigned int i;
-	KeySym keysym;
 	XKeyEvent *ev;
 
 	ev = &e->xkey;
-	keysym = XKeycodeToKeysym(dpy, (KeyCode)ev->keycode, 0);
 	for (i = 0; i < LENGTH(keys); i++)
-		if (keysym == keys[i].keysym
+		if (keymatch((KeyCode)ev->keycode, keys[i].keysym)
 		&& CLEANMASK(keys[i].mod) == CLEANMASK(ev->state)
 		&& keys[i].func)
 			keys[i].func(&(keys[i].arg));
@@ -2186,7 +2208,7 @@ updatestatus(void)
 {
 	if (!gettextprop(root, XA_WM_NAME, stext, sizeof(stext)))
 		strcpy(stext, "dwm-"VERSION);
-	drawbar(selmon);
+	drawbars();
 }
 
 void
